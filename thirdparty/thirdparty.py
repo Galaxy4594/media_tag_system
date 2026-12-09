@@ -1,18 +1,20 @@
 import os
+import re
 import platform
 import sys
 import time
+import queue
 import argparse
 import shutil
 import subprocess
 import json
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum, auto
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 import tarfile
-from typing import List, Optional, BinaryIO
+from typing import Dict, List, Optional, Tuple, BinaryIO
 
 # -------------------------------------------------------------------------
 # Script made to download and build thirdparty dependencies
@@ -176,10 +178,11 @@ def record_error(msg: str):
 def set_project(name: str):
     global CUR_PROJECT
     CUR_PROJECT = name
-    print(f"\n"
-          f"---------------------------------------------------------\n"
-          f" Current Project: {name}\n"
-          f"---------------------------------------------------------\n")
+    with PRINT_LOCK:
+        print(f"\n"
+              f"---------------------------------------------------------\n"
+              f" Current Project: {name}\n"
+              f"---------------------------------------------------------\n", flush=True)
 
 
 def push_dir(path: str):
@@ -241,17 +244,17 @@ def make_build_env() -> dict:
 
 
 def setup_vs_env():
-    if ARGS.no_build:
+    global VS_PATH
+    global VS_DEVENV
+    global VS_MSBUILD
+
+    if ARGS.no_build or VS_MSBUILD:
         return
 
     vswhere_exe = os.path.join(ROOT_DIR, "vswhere.exe")
     if not os.path.isfile(vswhere_exe):
         record_error("vswhere: vswhere.exe not found")
         return
-
-    global VS_PATH
-    global VS_DEVENV
-    global VS_MSBUILD
 
     vswhere = subprocess.Popen(
         [vswhere_exe, "-latest"],
@@ -262,17 +265,17 @@ def setup_vs_env():
     for line in vswhere.stdout:
         if line.startswith("productPath"):
             VS_DEVENV = line[len("productPath: "):].strip()
-            print(f"Set VS_DEVENV to \"{VS_DEVENV}\"")
+            print_color(Color.DEFAULT, f"Set VS_DEVENV to \"{VS_DEVENV}\"")
 
         elif line.startswith("installationPath"):
             VS_PATH = line[len("installationPath: "):].strip()
-            print(f"Set VS_PATH to \"{VS_PATH}\"")
+            print_color(Color.DEFAULT, f"Set VS_PATH to \"{VS_PATH}\"")
 
     vswhere.wait()
 
     if VS_PATH == "" or VS_DEVENV == "":
-        print("FATAL ERROR: Failed to find VS_DEVENV or VS_PATH?")
-        sys.exit(3)
+        record_error("vswhere: Failed to find VS_DEVENV or VS_PATH")
+        return
 
     VS_MSBUILD = os.path.join(VS_PATH, "Msbuild", "Current", "Bin", "amd64", "msbuild.exe")
 
@@ -331,7 +334,7 @@ def cmake_build_targets(folder: str, configs: List[str], targets: Optional[List[
 
     for cfg in configs:
         target_label = f" [{' '.join(targets)}]" if targets else ""
-        print(f"Building {CUR_PROJECT} - {cfg}{target_label}\n")
+        print(f"Building {CUR_PROJECT} - {cfg}{target_label}\n", flush=True)
         cmd = ["cmake", "--build", build_dir, "--config", cfg, "--parallel"]
         if targets:
             cmd += ["--target"] + targets
@@ -564,6 +567,8 @@ def build_freetype():
     if SYS_OS == OS.Windows:
         if not VS_MSBUILD:
             setup_vs_env()
+        if not VS_MSBUILD:
+            return
 
         # CMakeLists.txt links against objs/x64/Release Static
         ft_configs = []
@@ -576,7 +581,7 @@ def build_freetype():
 
         env = make_build_env()
         for cfg in ft_configs:
-            print(f"Building Freetype - {cfg}\n")
+            print(f"Building Freetype - {cfg}\n", flush=True)
             cmd = [
                 VS_MSBUILD,
                 "builds\\windows\\vc2010\\freetype.vcxproj",
@@ -731,9 +736,156 @@ def build_libjxl():
 
 
 # =================================================================================================
+# sourcepp fast dependency pre-fetching (avoids 12 serial full-history git clones during cmake)
+
+
+SOURCEPP_DISABLED_DEPS = {"tsl_hat_trie", "libjxl", "libwebp", "qoi", "tinyexr"}
+
+
+def parse_sourcepp_remote_libs(ext_cmake_path: str) -> List[Tuple[str, str, str]]:
+    if not os.path.isfile(ext_cmake_path):
+        return []
+
+    with open(ext_cmake_path, "r", encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+
+    pattern = re.compile(r"add_sourcepp_remote_library\(\s*([^\s)]+)\s+(https?://[^\s)]+)\s+([^\s)]+)")
+    deps = []
+    for name, repo, ref in pattern.findall(text):
+        clean_name = name.replace(":", "_")
+        if clean_name in SOURCEPP_DISABLED_DEPS:
+            continue
+        deps.append((clean_name, repo.rstrip("/"), ref.strip('"\'')))
+    return deps
+
+
+def parse_minizip_clone_repos(cmake_path: str) -> List[Tuple[str, str, str]]:
+    if not os.path.isfile(cmake_path):
+        return []
+
+    with open(cmake_path, "r", encoding="utf-8", errors="ignore") as f:
+        text = f.read()
+
+    pattern = re.compile(r"clone_repo\(\s*([^\s)]+)\s+(https?://[^\s)]+)\s+([^\s)]+)")
+    deps = []
+    for name, repo, ref in pattern.findall(text):
+        deps.append((name, repo.rstrip("/"), ref.strip('"\'')))
+    return deps
+
+
+def prefetch_repo_snapshot(name: str, repo: str, ref: str, cache_dir: str) -> Optional[str]:
+    dest_dir = os.path.join(cache_dir, f"{name.lower()}-src")
+    ref_file = os.path.join(dest_dir, ".prefetch_ref")
+
+    if not ARGS.force and os.path.isdir(dest_dir) and os.path.isfile(ref_file):
+        with open(ref_file, "r", encoding="utf-8", errors="ignore") as f:
+            if f.read().strip() == f"{repo}@{ref}":
+                return dest_dir
+
+    if os.path.isdir(dest_dir):
+        shutil.rmtree(dest_dir)
+
+    repo_clean = repo[:-4] if repo.endswith(".git") else repo
+    if repo_clean.startswith("https://github.com/"):
+        zip_url = f"{repo_clean}/archive/{ref}.zip"
+        data = download_file(zip_url, project=f"sourcepp/{name}")
+        if data == b"":
+            return None
+
+        tmp_zip = os.path.join(cache_dir, f"tmp.{name.lower()}.zip")
+        tmp_extract = os.path.join(cache_dir, f"tmp.{name.lower()}_extract")
+        if os.path.isdir(tmp_extract):
+            shutil.rmtree(tmp_extract)
+
+        if not write_file(tmp_zip, data, project=f"sourcepp/{name}"):
+            return None
+
+        try:
+            with ZipFile(tmp_zip) as zf:
+                zf.extractall(tmp_extract)
+        except Exception as exc:
+            record_error(f"sourcepp/{name}: Failed to extract snapshot zip: {exc}")
+            return None
+        finally:
+            if os.path.exists(tmp_zip):
+                os.remove(tmp_zip)
+
+        entries = os.listdir(tmp_extract)
+        if len(entries) == 1 and os.path.isdir(os.path.join(tmp_extract, entries[0])):
+            shutil.move(os.path.join(tmp_extract, entries[0]), dest_dir)
+            shutil.rmtree(tmp_extract)
+        else:
+            shutil.move(tmp_extract, dest_dir)
+    else:
+        # Non-GitHub repo (e.g. sourceware.org bzip2): shallow git clone
+        res = subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", ref, "--single-branch", repo, dest_dir],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if res.returncode != 0:
+            return None
+
+    with open(ref_file, "w", encoding="utf-8") as f:
+        f.write(f"{repo}@{ref}")
+    return dest_dir
+
+
+def prefetch_sourcepp_deps() -> List[str]:
+    sourcepp_dir = os.path.join(ROOT_DIR, "sourcepp")
+    cache_dir = os.path.join(sourcepp_dir, "_deps_cache")
+    os.makedirs(cache_dir, exist_ok=True)
+
+    ext_deps = parse_sourcepp_remote_libs(os.path.join(sourcepp_dir, "ext", "_ext.cmake"))
+    if not ext_deps:
+        return []
+
+    t_start = time.monotonic()
+    resolved: Dict[str, str] = {}
+
+    # Stage 1: fetch sourcepp's direct remote deps in parallel as GitHub zip snapshots
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = {pool.submit(prefetch_repo_snapshot, n, r, ref, cache_dir): n for n, r, ref in ext_deps}
+        for fut, name in futs.items():
+            path = fut.result()
+            if path:
+                resolved[name] = path
+
+    # Stage 2: fetch minizip-ng's nested remote deps (zlib, bzip2, liblzma, ppmd, zstd) in parallel
+    minizip_dir = resolved.get("minizip-ng")
+    if minizip_dir:
+        nested_deps = parse_minizip_clone_repos(os.path.join(minizip_dir, "CMakeLists.txt"))
+        if nested_deps:
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                futs = {pool.submit(prefetch_repo_snapshot, n, r, ref, cache_dir): n for n, r, ref in nested_deps}
+                for fut, name in futs.items():
+                    path = fut.result()
+                    if path:
+                        resolved[name] = path
+
+    # foto_falcon's CMakeLists.txt includes thirdparty/sourcepp/build/_deps/bufferstream-src/include directly
+    bs_cache = resolved.get("bufferstream")
+    if bs_cache:
+        bs_expected = os.path.join(sourcepp_dir, "build", "_deps", "bufferstream-src")
+        if not os.path.isdir(bs_expected) or ARGS.force:
+            if os.path.isdir(bs_expected):
+                shutil.rmtree(bs_expected)
+            os.makedirs(os.path.dirname(bs_expected), exist_ok=True)
+            shutil.copytree(bs_cache, bs_expected)
+        resolved["bufferstream"] = bs_expected
+
+    print_color(Color.GREEN, f"Prefetched {len(resolved)} sourcepp deps ({time.monotonic() - t_start:.1f}s)")
+
+    cmake_args = []
+    for name, path in resolved.items():
+        cmake_path = path.replace("\\", "/")
+        cmake_args.append(f"-DFETCHCONTENT_SOURCE_DIR_{name.upper()}={cmake_path}")
+    return cmake_args
 
 
 def configure_sourcepp():
+    prefetch_args = prefetch_sourcepp_deps()
     return cmake_configure(
         "sourcepp",
         "sourcepp",
@@ -748,7 +900,7 @@ def configure_sourcepp():
             "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF",
             "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO=OFF",
             "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG=OFF",
-        ],
+        ] + prefetch_args,
     )
 
 
@@ -804,14 +956,17 @@ Basic Structure for a task here:
     # OPTIONAL: Filename that gets downloaded, most stuff from github is different from the url filename
     "file": "FILENAME.zip/7z",
 
-    # OPTIONAL: Custom fetch function to run during Phase 1 (e.g. git clone)
+    # OPTIONAL: Custom fetch function to run during download stage (e.g. git clone / prebuilt)
     "fetch_func": function_pointer,
 
-    # OPTIONAL: CMake configure function to run in parallel during Phase 2
+    # OPTIONAL: CMake configure function to run as soon as download completes
     "configure_func": function_pointer,
 
-    # OPTIONAL: A compile/setup function to run during Phase 3
+    # OPTIONAL: A compile/setup function to run as soon as configure completes
     "func": function_pointer,
+
+    # OPTIONAL: Task names that must finish building before this task starts building
+    "depends_on": ["other_task"],
 
     # OPTIONAL: Name of the folder the file is extracted to, and will be renamed to what "name" is, usually not needed
     "extracted_folder": "",
@@ -833,6 +988,7 @@ TASK_LIST = {
             "url":  "https://nongnu.askapache.com/freetype/freetype-2.14.1.tar.xz",
             "file": "freetype-2.14.1.tar.xz",
             "func": build_freetype,
+            "depends_on": ["vswhere"] if SYS_OS == OS.Windows else [],
         },
         {
             "name": "libjpeg-turbo",
@@ -853,6 +1009,7 @@ TASK_LIST = {
             "url":  "https://github.com/felixbuenemann/libspng/archive/refs/heads/apng-support.zip",
             "file": "libspng-apng-support.zip",
             "func": build_libspng,
+            "depends_on": ["zlib-ng"],
         },
         {
             "name": "libwebp",
@@ -1063,10 +1220,8 @@ def extract_file(tmp_file: str, file_ext: str, tmp_folder: str, folder: str, use
 
 def fetch_item(item: dict):
     name = item.get("name", "")
-    if ARGS.target is not None and name not in ARGS.target:
-        return
 
-    # 1. Custom fetch functions (like git clone for libjxl)
+    # 1. Custom fetch functions (like prebuilt Windows jxl / Linux git clone)
     fetch_func = item.get("fetch_func")
     if fetch_func:
         try:
@@ -1144,9 +1299,6 @@ def fetch_item(item: dict):
 
 def configure_item(item: dict):
     name = item.get("name", "")
-    if ARGS.target is not None and name not in ARGS.target:
-        return
-
     if is_lib_built(name):
         return
 
@@ -1160,8 +1312,6 @@ def configure_item(item: dict):
 
 def build_item(item: dict):
     name = item.get("name", "")
-    if ARGS.target is not None and name not in ARGS.target:
-        return
 
     # Handle any deferred interactive extraction on the main thread
     if item.get("user_extract", False):
@@ -1220,42 +1370,96 @@ def main():
         clean_builds()
         return
 
-    active_tasks = TASK_LIST[SYS_OS] + TASK_LIST[OS.Any]
+    all_tasks = TASK_LIST[SYS_OS] + TASK_LIST[OS.Any]
+    if ARGS.target is not None:
+        active_tasks = [item for item in all_tasks if item.get("name", "") in ARGS.target]
+    else:
+        active_tasks = all_tasks
+
+    active_names = {item["name"] for item in active_tasks}
+    build_tasks = [item for item in active_tasks if item.get("func") or item.get("user_extract")]
 
     t0 = time.monotonic()
-    print_color(Color.GREEN, "\n--- Phase 1: Downloading & Extracting ---\n")
-    with ThreadPoolExecutor(max_workers=8) as executor:
-        futures = [executor.submit(fetch_item, item) for item in active_tasks]
-        for future in as_completed(futures):
+    print_color(Color.GREEN, f"\n--- Running Pipelined Fetch -> Configure -> Build ({', '.join(BUILD_CONFIGS)}) ---\n")
+
+    # Pipelined execution:
+    # - fetch_pool downloads & extracts every library concurrently
+    # - as soon as a library finishes downloading, it immediately configures in configure_pool
+    # - as soon as a library finishes configuring, it enters ready_queue for the main thread to build with full /MP
+    ready_queue: "queue.Queue[Optional[dict]]" = queue.Queue()
+    completed_builds = set()
+    deferred_builds: List[dict] = []
+
+    def try_release_deferred():
+        still_waiting = []
+        for item in deferred_builds:
+            deps = [d for d in item.get("depends_on", []) if d in active_names]
+            if all(d in completed_builds for d in deps):
+                ready_queue.put(item)
+            else:
+                still_waiting.append(item)
+        deferred_builds[:] = still_waiting
+
+    def enqueue_for_build(item: dict):
+        if ARGS.no_build or not (item.get("func") or item.get("user_extract")):
+            return
+        ready_queue.put(item)
+
+    with ThreadPoolExecutor(max_workers=8) as fetch_pool, ThreadPoolExecutor(max_workers=6) as config_pool:
+        config_futures = []
+        fetch_futures = []
+
+        def fetch_then_configure(item: dict):
+            submitted_cfg = False
             try:
-                future.result()
+                fetch_item(item)
+                if not ARGS.no_build and item.get("configure_func"):
+                    def run_cfg(it=item):
+                        try:
+                            configure_item(it)
+                        finally:
+                            enqueue_for_build(it)
+                    with PRINT_LOCK:
+                        config_futures.append(config_pool.submit(run_cfg))
+                    submitted_cfg = True
             except Exception as exc:
-                record_error(f"Worker thread failed: {exc}")
-    print_color(Color.GREEN, f"Phase 1 finished in {time.monotonic() - t0:.1f}s")
+                record_error(f"{item.get('name', 'unknown')}: Fetch stage crashed: {exc}")
+            finally:
+                if not submitted_cfg:
+                    enqueue_for_build(item)
 
-    if not ARGS.no_build:
-        t1 = time.monotonic()
-        print_color(Color.GREEN, "\n--- Phase 2: Configuring CMake Projects in Parallel ---\n")
-        config_tasks = [item for item in active_tasks if item.get("configure_func")]
-        with ThreadPoolExecutor(max_workers=min(8, max(1, len(config_tasks)))) as executor:
-            futures = [executor.submit(configure_item, item) for item in config_tasks]
-            for future in as_completed(futures):
-                try:
-                    future.result()
-                except Exception as exc:
-                    record_error(f"Configure thread failed: {exc}")
-        print_color(Color.GREEN, f"Phase 2 finished in {time.monotonic() - t1:.1f}s")
+        for item in active_tasks:
+            fetch_futures.append(fetch_pool.submit(fetch_then_configure, item))
 
-        t2 = time.monotonic()
-        print_color(Color.GREEN, f"\n--- Phase 3: Building ({', '.join(BUILD_CONFIGS)}) ---\n")
+        if not ARGS.no_build:
+            remaining_builds = len(build_tasks)
+            while remaining_builds > 0:
+                item = ready_queue.get()
+                if item is None:
+                    break
 
-        # Run platform-specific tasks first (vswhere must run before builds on Windows)
-        for item in TASK_LIST[SYS_OS]:
-            build_item(item)
+                deps = [d for d in item.get("depends_on", []) if d in active_names]
+                if not all(d in completed_builds for d in deps):
+                    deferred_builds.append(item)
+                    continue
 
-        for item in TASK_LIST[OS.Any]:
-            build_item(item)
-        print_color(Color.GREEN, f"Phase 3 finished in {time.monotonic() - t2:.1f}s")
+                build_item(item)
+                completed_builds.add(item["name"])
+                remaining_builds -= 1
+                try_release_deferred()
+
+        # Ensure all download-only tasks (e.g. ffmpeg, mpv, SDL3, FreeImageRe, glm) finish before exiting
+        for fut in fetch_futures:
+            try:
+                fut.result()
+            except Exception as exc:
+                record_error(f"Fetch thread failed: {exc}")
+
+        for fut in config_futures:
+            try:
+                fut.result()
+            except Exception as exc:
+                record_error(f"Configure thread failed: {exc}")
 
     errors_str = "Error" if len(ERROR_LIST) == 1 else "Errors"
     if len(ERROR_LIST) > 0:
