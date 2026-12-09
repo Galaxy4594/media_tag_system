@@ -178,13 +178,23 @@ if ( MSVC )
 	configure_file( "thirdparty/ckdl/build/Release/kdl.dll" "${PROJ_OUT}/kdl.dll" COPYONLY )
 	
 	message( "Copying jxl" )
-	configure_file( "thirdparty/libjxl/build/lib/Release/jxl.dll" "${PROJ_OUT}/jxl.dll" COPYONLY )
-	configure_file( "thirdparty/libjxl/build/lib/Release/jxl_cms.dll" "${PROJ_OUT}/jxl_cms.dll" COPYONLY )
-	configure_file( "thirdparty/libjxl/build/lib/Release/jxl_threads.dll" "${PROJ_OUT}/jxl_threads.dll" COPYONLY )
-	
-	configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlicommon.dll" "${PROJ_OUT}/brotlicommon.dll" COPYONLY )
-	configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlidec.dll" "${PROJ_OUT}/brotlidec.dll" COPYONLY )
-	configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlienc.dll" "${PROJ_OUT}/brotlienc.dll" COPYONLY )
+	if ( EXISTS "${CMAKE_CURRENT_LIST_DIR}/thirdparty/libjxl/x64-windows/bin/jxl.dll" )
+		configure_file( "thirdparty/libjxl/x64-windows/bin/jxl.dll" "${PROJ_OUT}/jxl.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/x64-windows/bin/jxl_cms.dll" "${PROJ_OUT}/jxl_cms.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/x64-windows/bin/jxl_threads.dll" "${PROJ_OUT}/jxl_threads.dll" COPYONLY )
+
+		configure_file( "thirdparty/libjxl/x64-windows/bin/brotlicommon.dll" "${PROJ_OUT}/brotlicommon.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/x64-windows/bin/brotlidec.dll" "${PROJ_OUT}/brotlidec.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/x64-windows/bin/brotlienc.dll" "${PROJ_OUT}/brotlienc.dll" COPYONLY )
+	else()
+		configure_file( "thirdparty/libjxl/build/lib/Release/jxl.dll" "${PROJ_OUT}/jxl.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/build/lib/Release/jxl_cms.dll" "${PROJ_OUT}/jxl_cms.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/build/lib/Release/jxl_threads.dll" "${PROJ_OUT}/jxl_threads.dll" COPYONLY )
+
+		configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlicommon.dll" "${PROJ_OUT}/brotlicommon.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlidec.dll" "${PROJ_OUT}/brotlidec.dll" COPYONLY )
+		configure_file( "thirdparty/libjxl/build/third_party/brotli/Release/brotlienc.dll" "${PROJ_OUT}/brotlienc.dll" COPYONLY )
+	endif()
 
 	message( "Copying ffmpeg libraries" )
 	configure_file( "thirdparty/ffmpeg/bin/avcodec-63.dll" "${PROJ_OUT}/avcodec-63.dll" COPYONLY )
@@ -412,6 +422,7 @@ include_directories(
 	"thirdparty/FreeImageRe/include"
 	"thirdparty/stb"
 	"thirdparty/ckdl/include"
+	"thirdparty/libjxl/x64-windows/include"
 	"thirdparty/libjxl/lib/include"
 	"thirdparty/libjxl/build/lib/include"
 	"thirdparty/ffmpeg/include"
@@ -518,9 +529,13 @@ link_directories(
 )
 
 if ( WIN32 )
+	if ( EXISTS "${CMAKE_CURRENT_LIST_DIR}/thirdparty/libjxl/x64-windows/lib" )
+		link_directories( "thirdparty/libjxl/x64-windows/lib" )
+	else()
+		link_directories( "thirdparty/libjxl/build/lib/Release" )
+	endif()
 	link_directories(
 		"thirdparty/libspng/build/Release"
-		"thirdparty/libjxl/build/lib/Release"
 		"thirdparty/SDL3/lib/x64"
 		"thirdparty/ffmpeg/lib"
 	)

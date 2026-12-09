@@ -347,6 +347,93 @@ def active_configs(supported: List[str]) -> List[str]:
     return selected if selected else [supported[0]]
 
 
+def files_exist(rel_paths: List[str]) -> bool:
+    return all(os.path.isfile(os.path.join(ROOT_DIR, p)) for p in rel_paths)
+
+
+def is_lib_built(name: str) -> bool:
+    if ARGS.force:
+        return False
+
+    if name == "freetype":
+        if SYS_OS != OS.Windows:
+            return True
+        ft_configs = []
+        if "Release" in BUILD_CONFIGS or "RelWithDebInfo" in BUILD_CONFIGS:
+            ft_configs.append("Release Static")
+        if "Debug" in BUILD_CONFIGS:
+            ft_configs.append("Debug Static")
+        if not ft_configs:
+            ft_configs = ["Release Static"]
+        return files_exist([os.path.join("freetype", "objs", "x64", cfg, "freetype.lib") for cfg in ft_configs])
+
+    if name == "libjpeg-turbo":
+        if SYS_OS == OS.Windows:
+            configs = active_configs(["Release", "Debug"])
+            return files_exist([
+                os.path.join("libjpeg-turbo", "build", cfg, f)
+                for cfg in configs for f in ("turbojpeg.lib", "turbojpeg.dll")
+            ])
+        return files_exist([os.path.join("libjpeg-turbo", "build", "libturbojpeg.so")])
+
+    if name == "zlib-ng":
+        if SYS_OS == OS.Windows:
+            configs = active_configs(["Release", "Debug"])
+            if "Release" not in configs:
+                configs = ["Release"] + configs
+            return files_exist([os.path.join("zlib-ng", "build", cfg, "zlibstatic.lib") for cfg in configs])
+        return files_exist([os.path.join("zlib-ng", "build", "libz.so")])
+
+    if name == "libspng":
+        if SYS_OS == OS.Windows:
+            return files_exist([
+                os.path.join("libspng", "build", "Release", "spng.lib"),
+                os.path.join("libspng", "build", "Release", "spng.dll"),
+            ])
+        return files_exist([os.path.join("libspng", "build", "libspng.so")])
+
+    if name == "libwebp":
+        if SYS_OS == OS.Windows:
+            configs = active_configs(["RelWithDebInfo", "Release", "Debug"])
+            return files_exist([
+                os.path.join("libwebp", "build", cfg, f)
+                for cfg in configs for f in ("libwebpdecoder.lib", "libwebpdemux.lib")
+            ])
+        return files_exist([
+            os.path.join("libwebp", "build", "libwebpdecoder.a"),
+            os.path.join("libwebp", "build", "libwebpdemux.a"),
+        ])
+
+    if name == "ckdl":
+        if SYS_OS == OS.Windows:
+            configs = active_configs(["RelWithDebInfo", "Release", "Debug"])
+            return files_exist([
+                os.path.join("ckdl", "build", cfg, f)
+                for cfg in configs for f in ("kdl.lib", "kdl.dll")
+            ])
+        return files_exist([os.path.join("ckdl", "build", "libkdl.so")])
+
+    if name == "jxl":
+        if SYS_OS == OS.Windows:
+            return True
+        return files_exist([
+            os.path.join("libjxl", "build", "lib", "libjxl.so"),
+            os.path.join("libjxl", "build", "lib", "libjxl_cms.so"),
+            os.path.join("libjxl", "build", "lib", "libjxl_threads.so"),
+        ])
+
+    if name == "sourcepp":
+        if SYS_OS == OS.Windows:
+            configs = active_configs(["RelWithDebInfo", "Release", "Debug"])
+            return files_exist([
+                os.path.join("sourcepp", "build", cfg, f)
+                for cfg in configs for f in ("sourcepp_vtfpp.lib", "sourcepp.lib", "sourcepp_compression.lib")
+            ])
+        return files_exist([os.path.join("sourcepp", "build", "libsourcepp_vtfpp.a")])
+
+    return False
+
+
 # =================================================================================================
 
 
@@ -528,10 +615,49 @@ def build_ckdl():
 
 
 def libjxl_fetch():
-    # Stable version of libjxl to use
-    branch = "v0.12.x"
     jxl_dir = os.path.join(ROOT_DIR, "libjxl")
     version_file = os.path.join(jxl_dir, "IMAGE_VIEW_VERSION")
+
+    if SYS_OS == OS.Windows:
+        # Use official prebuilt Windows binaries instead of compiling 187 Highway SIMD files from source
+        prebuilt_ver = "v0.12.0-prebuilt"
+        prebuilt_url = "https://github.com/libjxl/libjxl/releases/download/v0.12.0/jxl-x64-windows.7z"
+        expected_dll = os.path.join(jxl_dir, "x64-windows", "bin", "jxl.dll")
+
+        redownload = ARGS.force or not os.path.isfile(expected_dll)
+        if not redownload and os.path.isfile(version_file):
+            with open(version_file, "r") as version_io:
+                if version_io.read().strip() != prebuilt_ver:
+                    redownload = True
+        elif not redownload:
+            redownload = True
+
+        if not redownload:
+            print_color(Color.CYAN, "Already Downloaded: jxl (prebuilt)")
+            return
+
+        if os.path.isdir(jxl_dir):
+            print_color(Color.YELLOW, "JXL: Replacing existing libjxl folder with v0.12.0 Windows prebuilt")
+            shutil.rmtree(jxl_dir)
+
+        print_color(Color.CYAN, "Downloading \"jxl\" (v0.12.0 prebuilt)")
+        file_data = download_file(prebuilt_url, project="jxl")
+        if file_data == b"":
+            return
+
+        tmp_file = os.path.join(ROOT_DIR, "tmp.jxl-x64-windows.7z")
+        if not write_file(tmp_file, file_data, project="jxl"):
+            return
+
+        if not extract_file(tmp_file, "7z", "libjxl", jxl_dir, False, project="jxl"):
+            return
+
+        with open(version_file, "w") as version_io:
+            version_io.write(prebuilt_ver)
+        return
+
+    # Linux: clone and build stable v0.12.x from source
+    branch = "v0.12.x"
 
     redownload = ARGS.force
     if not redownload and os.path.isdir(jxl_dir):
@@ -572,6 +698,9 @@ def libjxl_fetch():
 
 
 def configure_libjxl():
+    if SYS_OS == OS.Windows:
+        return True
+
     return cmake_configure(
         "jxl",
         "libjxl",
@@ -594,7 +723,7 @@ def configure_libjxl():
 
 
 def build_libjxl():
-    if ARGS.no_build or "jxl" not in CONFIGURED_PROJECTS:
+    if SYS_OS == OS.Windows or ARGS.no_build or "jxl" not in CONFIGURED_PROJECTS:
         return
 
     set_project("jxl")
@@ -615,6 +744,10 @@ def configure_sourcepp():
             "-DSOURCEPP_VTFPP_SUPPORT_JXL=OFF",
             "-DSOURCEPP_VTFPP_SUPPORT_QOI=OFF",
             "-DSOURCEPP_VTFPP_SUPPORT_WEBP=OFF",
+            # Avoid /GL LTO so sourcepp builds faster and doesn't force /LTCG link restarts on foto_falcon
+            "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=OFF",
+            "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELWITHDEBINFO=OFF",
+            "-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_DEBUG=OFF",
         ],
     )
 
@@ -1014,6 +1147,9 @@ def configure_item(item: dict):
     if ARGS.target is not None and name not in ARGS.target:
         return
 
+    if is_lib_built(name):
+        return
+
     configure_func = item.get("configure_func")
     if configure_func:
         try:
@@ -1039,6 +1175,10 @@ def build_item(item: dict):
 
     func = item.get("func")
     if func:
+        if name != "vswhere" and is_lib_built(name):
+            print_color(Color.CYAN, f"Already Built: {name}")
+            return
+
         print_color(Color.CYAN, f"Running Task Function: \"{name}\"")
         try:
             func()
@@ -1057,7 +1197,8 @@ def clean_builds():
             continue
 
         folder_name = "libjxl" if name == "jxl" else name
-        build_path = os.path.join(ROOT_DIR, folder_name, "build")
+        clean_sub = "objs" if name == "freetype" else "build"
+        build_path = os.path.join(ROOT_DIR, folder_name, clean_sub)
         if os.path.isdir(build_path):
             print_color(Color.YELLOW, f"Cleaning {build_path}")
             shutil.rmtree(build_path)
