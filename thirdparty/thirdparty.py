@@ -1,6 +1,7 @@
 import os
 import platform
 import sys
+import time
 import argparse
 import shutil
 import subprocess
@@ -11,7 +12,7 @@ from enum import Enum, auto
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 import tarfile
-from typing import List, BinaryIO
+from typing import List, Optional, BinaryIO
 
 # -------------------------------------------------------------------------
 # Script made to download and build thirdparty dependencies
@@ -160,6 +161,7 @@ CUR_PROJECT = "PROJECT"
 ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
 DIR_STACK = []
 BUILD_CONFIGS = ["Release"]
+CONFIGURED_PROJECTS = set()
 
 
 def record_error(msg: str):
@@ -214,13 +216,28 @@ def syscmd(cmd: str, string: str, project: str = None) -> bool:
     return False
 
 
-def syscall(cmd: list, string: str, project: str = None) -> bool:
-    ret = subprocess.call(cmd)
+def syscall(cmd: list, string: str, project: str = None, cwd: str = None, env: dict = None) -> bool:
+    ret = subprocess.call(cmd, cwd=cwd, env=env)
     if ret == 0:
         return True
 
     syscmd_err(ret, string, project)
     return False
+
+
+def make_build_env() -> dict:
+    env = os.environ.copy()
+    if SYS_OS == OS.Windows:
+        # /MP compiles source files inside each vcxproj across all CPU cores; /FS keeps Debug PDB writes safe
+        existing_cl = env.get("CL", "")
+        extra_flags = []
+        if "/MP" not in existing_cl:
+            extra_flags.append("/MP")
+        if "/FS" not in existing_cl:
+            extra_flags.append("/FS")
+        if extra_flags:
+            env["CL"] = (existing_cl + " " + " ".join(extra_flags)).strip()
+    return env
 
 
 def setup_vs_env():
@@ -284,11 +301,42 @@ def parse_args() -> argparse.Namespace:
 # =================================================================================================
 
 
-def cmake_built_targets(targets: List[str]):
-    global CUR_PROJECT
-    for target in targets:
-        print(f"Building {CUR_PROJECT} - {target}\n")
-        if not syscmd(f"cmake --build ./build --config {target} --parallel", f"Failed to build in {target}"):
+def cmake_configure(project: str, folder: str, extra_args: List[str]) -> bool:
+    src_dir = os.path.join(ROOT_DIR, folder)
+    build_dir = os.path.join(src_dir, "build")
+    if not os.path.isdir(src_dir):
+        return False
+
+    start = time.monotonic()
+    print_color(Color.CYAN, f"Configuring \"{project}\"")
+    cmd = ["cmake", "-S", src_dir, "-B", build_dir] + extra_args
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    elapsed = time.monotonic() - start
+
+    if res.returncode != 0:
+        with PRINT_LOCK:
+            sys.stderr.write(f"\n--- CMake configure failed for {project} ---\n{res.stdout}\n")
+        syscmd_err(res.returncode, "Failed to run cmake", project=project)
+        return False
+
+    print_color(Color.GREEN, f"Configured \"{project}\" ({elapsed:.1f}s)")
+    with PRINT_LOCK:
+        CONFIGURED_PROJECTS.add(project)
+    return True
+
+
+def cmake_build_targets(folder: str, configs: List[str], targets: Optional[List[str]] = None) -> bool:
+    build_dir = os.path.join(ROOT_DIR, folder, "build")
+    env = make_build_env()
+
+    for cfg in configs:
+        target_label = f" [{' '.join(targets)}]" if targets else ""
+        print(f"Building {CUR_PROJECT} - {cfg}{target_label}\n")
+        cmd = ["cmake", "--build", build_dir, "--config", cfg, "--parallel"]
+        if targets:
+            cmd += ["--target"] + targets
+
+        if not syscall(cmd, f"Failed to build in {cfg}", env=env):
             return False
 
     return True
@@ -302,103 +350,129 @@ def active_configs(supported: List[str]) -> List[str]:
 # =================================================================================================
 
 
-def post_jpeg_extract():
-    if ARGS.no_build or not os.path.isdir("libjpeg-turbo"):
+def configure_jpeg():
+    return cmake_configure(
+        "libjpeg-turbo",
+        "libjpeg-turbo",
+        [
+            "-DWITH_TOOLS=OFF",
+            "-DWITH_TESTS=OFF",
+            "-DWITH_SYSTEM_SPNG=OFF",
+            "-DWITH_SYSTEM_ZLIB=OFF",
+            "-DPNG_SUPPORTED=OFF",
+            "-DENABLE_STATIC=OFF",
+        ],
+    )
+
+
+def build_jpeg():
+    if ARGS.no_build or "libjpeg-turbo" not in CONFIGURED_PROJECTS:
         return
 
     set_project("libjpeg-turbo")
-    os.chdir("libjpeg-turbo")
-
-    build_options = "-DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_SYSTEM_SPNG=OFF -DWITH_SYSTEM_ZLIB=OFF -DPNG_SUPPORTED=OFF"
-
-    if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(active_configs(["Release", "Debug"]))
+    cmake_build_targets("libjpeg-turbo", active_configs(["Release", "Debug"]), targets=["turbojpeg"])
 
 
 # =================================================================================================
 
 
-def post_zlib_extract():
-    if ARGS.no_build or not os.path.isdir("zlib-ng"):
+def configure_zlib():
+    return cmake_configure(
+        "zlib-ng",
+        "zlib-ng",
+        [
+            "-DWITH_GTEST=OFF",
+            "-DZLIB_COMPAT=ON",
+            "-DZLIB_ENABLE_TESTS=OFF",
+        ],
+    )
+
+
+def build_zlib():
+    if ARGS.no_build or "zlib-ng" not in CONFIGURED_PROJECTS:
         return
 
     set_project("zlib-ng")
-    os.chdir("zlib-ng")
-
-    build_options = "-DWITH_GTEST=OFF -DZLIB_COMPAT=ON"
-
-    if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
-        return
-
     # libspng links against Release/zlibstatic.lib on Windows, so keep Release built when needed
-    targets = active_configs(["Release", "Debug"])
-    if SYS_OS == OS.Windows and "Release" not in targets:
-        targets = ["Release"] + targets
+    configs = active_configs(["Release", "Debug"])
+    if SYS_OS == OS.Windows and "Release" not in configs:
+        configs = ["Release"] + configs
 
-    cmake_built_targets(targets)
+    target = ["zlibstatic"] if SYS_OS == OS.Windows else ["zlib"]
+    cmake_build_targets("zlib-ng", configs, targets=target)
 
 
 # =================================================================================================
 
 
-def post_libspng_extract():
-    if ARGS.no_build or not os.path.isdir("libspng"):
+def build_libspng():
+    if ARGS.no_build or not os.path.isdir(os.path.join(ROOT_DIR, "libspng")):
         return
 
     set_project("libspng")
-    os.chdir("libspng")
 
+    # libspng depends on zlib-ng/build output, so configure it right after zlib-ng builds
     zlib_path = os.path.join(ROOT_DIR, "zlib-ng", "build")
     if SYS_OS == OS.Windows:
         zlib_build = os.path.join(zlib_path, "Release", "zlibstatic.lib")
     else:
         zlib_build = os.path.join(zlib_path, "libz.so")
 
-    build_options = f'-DBUILD_EXAMPLES=OFF -DSPNG_SHARED=ON "-DZLIB_LIBRARY={zlib_build}" "-DZLIB_INCLUDE_DIR={zlib_path}"'
-
-    if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
+    if not cmake_configure(
+        "libspng",
+        "libspng",
+        [
+            "-DBUILD_EXAMPLES=OFF",
+            "-DSPNG_SHARED=ON",
+            f"-DZLIB_LIBRARY={zlib_build}",
+            f"-DZLIB_INCLUDE_DIR={zlib_path}",
+        ],
+    ):
         return
 
-    cmake_built_targets(["Release"])
+    cmake_build_targets("libspng", ["Release"], targets=["spng"])
 
 
 # =================================================================================================
 
 
-def post_libwebp_extract():
-    if ARGS.no_build or not os.path.isdir("libwebp"):
+def configure_libwebp():
+    return cmake_configure(
+        "libwebp",
+        "libwebp",
+        [
+            "-DWEBP_BUILD_ANIM_UTILS=OFF",
+            "-DWEBP_BUILD_CWEBP=OFF",
+            "-DWEBP_BUILD_DWEBP=OFF",
+            "-DWEBP_BUILD_GIF2WEBP=OFF",
+            "-DWEBP_BUILD_IMG2WEBP=OFF",
+            "-DWEBP_BUILD_VWEBP=OFF",
+            "-DWEBP_BUILD_EXTRAS=OFF",
+        ],
+    )
+
+
+def build_libwebp():
+    if ARGS.no_build or "libwebp" not in CONFIGURED_PROJECTS:
         return
 
     set_project("libwebp")
-    os.chdir("libwebp")
-
-    build_options = (
-        "-DWEBP_BUILD_ANIM_UTILS=OFF "
-        "-DWEBP_BUILD_CWEBP=OFF "
-        "-DWEBP_BUILD_DWEBP=OFF "
-        "-DWEBP_BUILD_GIF2WEBP=OFF "
-        "-DWEBP_BUILD_IMG2WEBP=OFF "
-        "-DWEBP_BUILD_VWEBP=ON "
-        "-DWEBP_BUILD_EXTRAS=OFF "
+    cmake_build_targets(
+        "libwebp",
+        active_configs(["RelWithDebInfo", "Release", "Debug"]),
+        targets=["webpdecoder", "webpdemux"],
     )
-
-    if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
 
 
-def post_freetype_extract():
-    if ARGS.no_build or not os.path.isdir("freetype"):
+def build_freetype():
+    ft_dir = os.path.join(ROOT_DIR, "freetype")
+    if ARGS.no_build or not os.path.isdir(ft_dir):
         return
 
     set_project("Freetype")
-    os.chdir("freetype")
 
     if SYS_OS == OS.Windows:
         if not VS_MSBUILD:
@@ -413,15 +487,17 @@ def post_freetype_extract():
         if not ft_configs:
             ft_configs = ["Release Static"]
 
+        env = make_build_env()
         for cfg in ft_configs:
             print(f"Building Freetype - {cfg}\n")
             cmd = [
                 VS_MSBUILD,
                 "builds\\windows\\vc2010\\freetype.vcxproj",
+                "-m",
                 f"-property:Configuration={cfg}",
                 "-property:Platform=x64",
             ]
-            syscall(cmd, f"Failed to build Freetype ({cfg})")
+            syscall(cmd, f"Failed to build Freetype ({cfg})", cwd=ft_dir, env=env)
     else:
         print("Skipping Freetype build on Linux (system freetype package is used)")
 
@@ -429,33 +505,23 @@ def post_freetype_extract():
 # =================================================================================================
 
 
-def compile_nativefiledialog():
-    if ARGS.no_build or not os.path.isdir("nativefiledialog"):
-        return
-
-    set_project("Native File Dialog")
-    os.chdir("nativefiledialog")
-
-    if not syscmd("cmake -B build .", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
+def configure_ckdl():
+    return cmake_configure(
+        "ckdl",
+        "ckdl",
+        [
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DBUILD_TESTING=OFF",
+        ],
+    )
 
 
-# =================================================================================================
-
-
-def compile_ckdl():
-    if ARGS.no_build or not os.path.isdir("ckdl"):
+def build_ckdl():
+    if ARGS.no_build or "ckdl" not in CONFIGURED_PROJECTS:
         return
 
     set_project("ckdl")
-    os.chdir("ckdl")
-
-    if not syscmd("cmake -B build -DBUILD_SHARED_LIBS=ON .", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
+    cmake_build_targets("ckdl", active_configs(["RelWithDebInfo", "Release", "Debug"]), targets=["kdl"])
 
 
 # =================================================================================================
@@ -505,57 +571,65 @@ def libjxl_fetch():
         print_color(Color.CYAN, "Already Downloaded: jxl")
 
 
-def libjxl_build():
-    if ARGS.no_build or not os.path.isdir("libjxl"):
+def configure_libjxl():
+    return cmake_configure(
+        "jxl",
+        "libjxl",
+        [
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DBUILD_SHARED_LIBS=ON",
+            "-DJPEGXL_ENABLE_FUZZERS=OFF",
+            "-DCXX_FUZZERS_SUPPORTED=OFF",
+            "-DJPEGXL_ENABLE_DOXYGEN=OFF",
+            "-DJPEGXL_ENABLE_MANPAGES=OFF",
+            "-DJPEGXL_ENABLE_EXAMPLES=OFF",
+            "-DJPEGXL_ENABLE_JNI=OFF",
+            "-DJPEGXL_ENABLE_OPENEXR=OFF",
+            "-DJPEGXL_ENABLE_SJPEG=OFF",
+            "-DJPEGXL_ENABLE_BENCHMARK=OFF",
+            "-DBUILD_TESTING=OFF",
+            "-DJPEGXL_ENABLE_TOOLS=OFF",
+        ],
+    )
+
+
+def build_libjxl():
+    if ARGS.no_build or "jxl" not in CONFIGURED_PROJECTS:
         return
 
     set_project("jxl")
-    os.chdir("libjxl")
-
-    defines = (
-        "-DBUILD_SHARED_LIBS=ON "
-        "-DJPEGXL_ENABLE_FUZZERS=OFF "
-        "-DCXX_FUZZERS_SUPPORTED=OFF "
-        "-DJPEGXL_ENABLE_DOXYGEN=OFF "
-        "-DJPEGXL_ENABLE_MANPAGES=OFF "
-        "-DJPEGXL_ENABLE_EXAMPLES=OFF "
-        "-DJPEGXL_ENABLE_JNI=OFF "
-        "-DJPEGXL_ENABLE_OPENEXR=OFF "
-        "-DJPEGXL_ENABLE_SJPEG=OFF "
-        "-DJPEGXL_ENABLE_BENCHMARK=OFF "
-        "-DBUILD_TESTING=OFF "
-        "-DJPEGXL_ENABLE_TOOLS=OFF"
-    )
-
-    if not syscmd(f"cmake -B build -DCMAKE_BUILD_TYPE=Release {defines}", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(["Release"])
+    cmake_build_targets("libjxl", ["Release"], targets=["jxl", "jxl_cms", "jxl_threads"])
 
 
 # =================================================================================================
 
 
-def compile_sourcepp():
-    if ARGS.no_build or not os.path.isdir("sourcepp"):
+def configure_sourcepp():
+    return cmake_configure(
+        "sourcepp",
+        "sourcepp",
+        [
+            "-DSOURCEPP_LIBS_START_ENABLED=OFF",
+            "-DSOURCEPP_USE_VTFPP=ON",
+            "-DSOURCEPP_VTFPP_SUPPORT_EXR=OFF",
+            "-DSOURCEPP_VTFPP_SUPPORT_JXL=OFF",
+            "-DSOURCEPP_VTFPP_SUPPORT_QOI=OFF",
+            "-DSOURCEPP_VTFPP_SUPPORT_WEBP=OFF",
+        ],
+    )
+
+
+def build_sourcepp():
+    if ARGS.no_build or "sourcepp" not in CONFIGURED_PROJECTS:
         return
 
     set_project("sourcepp")
-    os.chdir("sourcepp")
-
-    build_ops = (
-        "-DSOURCEPP_LIBS_START_ENABLED=OFF "
-        "-DSOURCEPP_USE_VTFPP=ON "
-        "-DSOURCEPP_VTFPP_SUPPORT_EXR=OFF "
-        "-DSOURCEPP_VTFPP_SUPPORT_JXL=OFF "
-        "-DSOURCEPP_VTFPP_SUPPORT_QOI=OFF "
-        "-DSOURCEPP_VTFPP_SUPPORT_WEBP=OFF "
+    # Only build sourcepp_vtfpp + its direct deps (skips unused libtomcrypt, libtommath, minizip-ng, etc.)
+    cmake_build_targets(
+        "sourcepp",
+        active_configs(["RelWithDebInfo", "Release", "Debug"]),
+        targets=["sourcepp_vtfpp"],
     )
-
-    if not syscmd(f"cmake -B build {build_ops} .", "Failed to run cmake"):
-        return
-
-    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
@@ -600,7 +674,10 @@ Basic Structure for a task here:
     # OPTIONAL: Custom fetch function to run during Phase 1 (e.g. git clone)
     "fetch_func": function_pointer,
 
-    # OPTIONAL: A compile/setup function to run during Phase 2 after extracting it
+    # OPTIONAL: CMake configure function to run in parallel during Phase 2
+    "configure_func": function_pointer,
+
+    # OPTIONAL: A compile/setup function to run during Phase 3
     "func": function_pointer,
 
     # OPTIONAL: Name of the folder the file is extracted to, and will be renamed to what "name" is, usually not needed
@@ -622,37 +699,41 @@ TASK_LIST = {
             "name": "freetype",
             "url":  "https://nongnu.askapache.com/freetype/freetype-2.14.1.tar.xz",
             "file": "freetype-2.14.1.tar.xz",
-            "func": post_freetype_extract,
+            "func": build_freetype,
         },
         {
             "name": "libjpeg-turbo",
             "url":  "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/3.2.0.zip",
             "file": "libjpeg-turbo-3.2.0.zip",
-            "func": post_jpeg_extract,
+            "configure_func": configure_jpeg,
+            "func": build_jpeg,
         },
         {
             "name": "zlib-ng",
             "url":  "https://github.com/zlib-ng/zlib-ng/archive/refs/tags/2.2.5.zip",
             "file": "zlib-ng-2.2.5.zip",
-            "func": post_zlib_extract,
+            "configure_func": configure_zlib,
+            "func": build_zlib,
         },
         {
             "name": "libspng",
             "url":  "https://github.com/felixbuenemann/libspng/archive/refs/heads/apng-support.zip",
             "file": "libspng-apng-support.zip",
-            "func": post_libspng_extract,
+            "func": build_libspng,
         },
         {
             "name": "libwebp",
             "url":  "https://github.com/webmproject/libwebp/archive/refs/heads/main.zip",
             "file": "libwebp-main.zip",
-            "func": post_libwebp_extract,
+            "configure_func": configure_libwebp,
+            "func": build_libwebp,
         },
         {
             "name": "ckdl",
             "url":  "https://github.com/tjol/ckdl/archive/refs/heads/main.zip",
             "file": "ckdl-main.zip",
-            "func": compile_ckdl,
+            "configure_func": configure_ckdl,
+            "func": build_ckdl,
         },
         {
             "name": "glm",
@@ -663,13 +744,15 @@ TASK_LIST = {
         {
             "name": "jxl",
             "fetch_func": libjxl_fetch,
-            "func": libjxl_build,
+            "configure_func": configure_libjxl,
+            "func": build_libjxl,
         },
         {
             "name": "sourcepp",
             "url":  "https://github.com/craftablescience/sourcepp/archive/refs/tags/v2026.11.1.zip",
             "file": "sourcepp-2026.11.1.zip",
-            "func": compile_sourcepp,
+            "configure_func": configure_sourcepp,
+            "func": build_sourcepp,
         },
     ],
 
@@ -909,7 +992,7 @@ def fetch_item(item: dict):
     if not write_file(tmp_file, file_data, project=name):
         return
 
-    # Defer interactive user extraction to main thread during Phase 2
+    # Defer interactive user extraction to main thread
     if is_zip and not user_extract:
         dest_folder = ROOT_DIR if extract_folder == "." else os.path.join(ROOT_DIR, extract_folder)
         if ARGS.force and extract_folder != "." and os.path.isdir(dest_folder):
@@ -924,6 +1007,19 @@ def fetch_item(item: dict):
                 shutil.rmtree(target_dir)
             if os.path.exists(src_path):
                 os.rename(src_path, target_dir)
+
+
+def configure_item(item: dict):
+    name = item.get("name", "")
+    if ARGS.target is not None and name not in ARGS.target:
+        return
+
+    configure_func = item.get("configure_func")
+    if configure_func:
+        try:
+            configure_func()
+        except Exception as exc:
+            record_error(f"{name}: Configure function crashed: {exc}")
 
 
 def build_item(item: dict):
@@ -985,6 +1081,7 @@ def main():
 
     active_tasks = TASK_LIST[SYS_OS] + TASK_LIST[OS.Any]
 
+    t0 = time.monotonic()
     print_color(Color.GREEN, "\n--- Phase 1: Downloading & Extracting ---\n")
     with ThreadPoolExecutor(max_workers=8) as executor:
         futures = [executor.submit(fetch_item, item) for item in active_tasks]
@@ -993,15 +1090,31 @@ def main():
                 future.result()
             except Exception as exc:
                 record_error(f"Worker thread failed: {exc}")
+    print_color(Color.GREEN, f"Phase 1 finished in {time.monotonic() - t0:.1f}s")
 
-    print_color(Color.GREEN, f"\n--- Phase 2: Building ({', '.join(BUILD_CONFIGS)}) ---\n")
+    if not ARGS.no_build:
+        t1 = time.monotonic()
+        print_color(Color.GREEN, "\n--- Phase 2: Configuring CMake Projects in Parallel ---\n")
+        config_tasks = [item for item in active_tasks if item.get("configure_func")]
+        with ThreadPoolExecutor(max_workers=min(8, max(1, len(config_tasks)))) as executor:
+            futures = [executor.submit(configure_item, item) for item in config_tasks]
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    record_error(f"Configure thread failed: {exc}")
+        print_color(Color.GREEN, f"Phase 2 finished in {time.monotonic() - t1:.1f}s")
 
-    # Run platform-specific tasks first (vswhere must run before builds on Windows)
-    for item in TASK_LIST[SYS_OS]:
-        build_item(item)
+        t2 = time.monotonic()
+        print_color(Color.GREEN, f"\n--- Phase 3: Building ({', '.join(BUILD_CONFIGS)}) ---\n")
 
-    for item in TASK_LIST[OS.Any]:
-        build_item(item)
+        # Run platform-specific tasks first (vswhere must run before builds on Windows)
+        for item in TASK_LIST[SYS_OS]:
+            build_item(item)
+
+        for item in TASK_LIST[OS.Any]:
+            build_item(item)
+        print_color(Color.GREEN, f"Phase 3 finished in {time.monotonic() - t2:.1f}s")
 
     errors_str = "Error" if len(ERROR_LIST) == 1 else "Errors"
     if len(ERROR_LIST) > 0:
@@ -1012,7 +1125,7 @@ def main():
 
     print(f"\n"
           f"---------------------------------------------------------\n"
-          f" Finished - {len(ERROR_LIST)} {errors_str}\n"
+          f" Finished in {time.monotonic() - t0:.1f}s - {len(ERROR_LIST)} {errors_str}\n"
           f"---------------------------------------------------------\n")
 
     if len(ERROR_LIST) > 0:
