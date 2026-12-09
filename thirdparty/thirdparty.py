@@ -5,26 +5,20 @@ import argparse
 import shutil
 import subprocess
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from enum import Enum, auto
 from urllib.request import Request, urlopen
 from zipfile import ZipFile
 import tarfile
-from typing import List, Dict, BinaryIO
+from typing import List, BinaryIO
 
 # -------------------------------------------------------------------------
-# Script made to download thirdparty stuff quickly
-# maybe i can improve this later to be able to build it for you automatically
-# not everything uses cmake here anyway so
-#
-# TODO: split up into more files, this is already like a mini build system,
-#  but very messy as it's one file
+# Script made to download and build thirdparty dependencies
 # -------------------------------------------------------------------------
 
-try:
-    import py7zr
-except ImportError:
-    print("Error importing py7zr: install with pip and run this again")
-    quit(2)
+PRINT_LOCK = threading.Lock()
+SEVENZIP_LOCK = threading.Lock()
 
 
 # Win32 Console Color Printing
@@ -36,8 +30,6 @@ if os.name == "nt":
     if platform.release().startswith("10"):
         # hack to enter virtual terminal mode,
         # could do it properly, but that's a lot of lines and this works just fine
-        import subprocess
-
         subprocess.call('', shell=True)
     else:
         import ctypes
@@ -85,7 +77,7 @@ def warning(*text):
 
 def error(*text):
     _print_severity(Severity.ERROR, "\n        ", *text, "\n")
-    quit(1)
+    sys.exit(1)
 
 
 def verbose(*text):
@@ -102,18 +94,17 @@ def _print_severity(level: Severity, spacing: str, *text):
 
 def win32_set_fore_color(color: int):
     ctypes.windll.kernel32.SetConsoleTextAttribute(_win32_handle, color)
-    # if not ctypes.windll.kernel32.SetConsoleTextAttribute(_win32_handle, color):
-    #     print(f"[ERROR] WIN32 Changing Colors Failed, Error Code: {str(ctypes.GetLastError())},"
-    #           f" color: {color}, handle: {str(_win32_handle)}")
 
 
 def stdout_color(color: Color, *text):
-    if _win32_legacy_con:
-        win32_set_fore_color(int(color.value))
-        sys.stdout.write("".join(text))
-        win32_set_fore_color(int(Color.DEFAULT.value))
-    else:
-        sys.stdout.write(color.value + "".join(text) + Color.DEFAULT.value)
+    with PRINT_LOCK:
+        if _win32_legacy_con:
+            win32_set_fore_color(int(color.value))
+            sys.stdout.write("".join(text))
+            win32_set_fore_color(int(Color.DEFAULT.value))
+        else:
+            sys.stdout.write(color.value + "".join(text) + Color.DEFAULT.value)
+        sys.stdout.flush()
 
 
 def print_color(color: Color, *text):
@@ -121,10 +112,11 @@ def print_color(color: Color, *text):
 
 
 def set_con_color(color: Color):
-    if _win32_legacy_con:
-        win32_set_fore_color(int(color.value))
-    else:
-        sys.stdout.write(color.value)
+    with PRINT_LOCK:
+        if _win32_legacy_con:
+            win32_set_fore_color(int(color.value))
+        else:
+            sys.stdout.write(color.value)
 
 
 # TODO: make enum flags or something later on if you add another platform here
@@ -134,7 +126,6 @@ class OS(Enum):
     Linux = auto(),
 
 
-# maybe obsolete
 PUBLIC_DIR = "../public"
 BUILD_DIR = "build"
 
@@ -145,7 +136,7 @@ elif sys.platform == "win32":
 else:
     SYS_OS = None
     print("Error: unsupported/untested platform: " + sys.platform)
-    quit(1)
+    sys.exit(1)
 
 
 if SYS_OS == OS.Windows:
@@ -168,6 +159,16 @@ ERROR_LIST = []
 CUR_PROJECT = "PROJECT"
 ROOT_DIR = os.path.dirname(os.path.realpath(__file__))
 DIR_STACK = []
+BUILD_CONFIGS = ["Release"]
+
+
+def record_error(msg: str):
+    if not msg.endswith("\n"):
+        msg += "\n"
+    with PRINT_LOCK:
+        ERROR_LIST.append(msg)
+        sys.stderr.write(msg)
+        sys.stderr.flush()
 
 
 def set_project(name: str):
@@ -199,66 +200,84 @@ def reset_dir():
 
 
 # System Command Failed!
-def syscmd_err(ret: int, string: str):
-    global CUR_PROJECT
-    error = f"{CUR_PROJECT}: {string}: return code {ret}\n"
-    ERROR_LIST.append(error)
-    sys.stderr.write(error)
+def syscmd_err(ret: int, string: str, project: str = None):
+    proj = project if project else CUR_PROJECT
+    record_error(f"{proj}: {string}: return code {ret}")
 
 
-def syscmd(cmd: str, string: str) -> bool:
+def syscmd(cmd: str, string: str, project: str = None) -> bool:
     ret = os.system(cmd)
     if ret == 0:
         return True
 
-    # System Command Failed!
-    syscmd_err(ret, string)
+    syscmd_err(ret, string, project)
     return False
 
 
-def syscall(cmd: list, string: str) -> bool:
+def syscall(cmd: list, string: str, project: str = None) -> bool:
     ret = subprocess.call(cmd)
     if ret == 0:
         return True
 
-    # System Command Failed!
-    syscmd_err(ret, string)
+    syscmd_err(ret, string, project)
     return False
 
 
 def setup_vs_env():
-    #cmd = "vswhere.exe -latest -requires Microsoft.Component.MSBuild -find MSBuild\**\Bin\MSBuild.exe"
-    cmd = "vswhere.exe -latest"
+    if ARGS.no_build:
+        return
+
+    vswhere_exe = os.path.join(ROOT_DIR, "vswhere.exe")
+    if not os.path.isfile(vswhere_exe):
+        record_error("vswhere: vswhere.exe not found")
+        return
 
     global VS_PATH
     global VS_DEVENV
     global VS_MSBUILD
 
-    vswhere = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    vswhere = subprocess.Popen(
+        [vswhere_exe, "-latest"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        universal_newlines=True,
+    )
     for line in vswhere.stdout:
         if line.startswith("productPath"):
-            VS_DEVENV = line[len("productPath: "):-1]
+            VS_DEVENV = line[len("productPath: "):].strip()
             print(f"Set VS_DEVENV to \"{VS_DEVENV}\"")
 
         elif line.startswith("installationPath"):
-            VS_PATH = line[len("installationPath: "):-1]
+            VS_PATH = line[len("installationPath: "):].strip()
             print(f"Set VS_PATH to \"{VS_PATH}\"")
+
+    vswhere.wait()
 
     if VS_PATH == "" or VS_DEVENV == "":
         print("FATAL ERROR: Failed to find VS_DEVENV or VS_PATH?")
-        quit(3)
+        sys.exit(3)
 
-    # VS_MSBUILD=C:\Program Files\Microsoft Visual Studio\2022\Community\Msbuild\Current\Bin\amd64\msbuild.exe
-    VS_MSBUILD = VS_PATH + "\\Msbuild\\Current\\Bin\\amd64\\msbuild.exe"
+    VS_MSBUILD = os.path.join(VS_PATH, "Msbuild", "Current", "Bin", "amd64", "msbuild.exe")
 
 
 def parse_args() -> argparse.Namespace:
-    args = argparse.ArgumentParser()
-    args.add_argument("-nb", "--no-build", action="store_true", help="Don't build the libraries")
-    # args.add_argument("-d", "--no-download", action="store_true", help="Don't download the libraries")
+    args = argparse.ArgumentParser(description="Download and build thirdparty dependencies for foto_falcon")
+    args.add_argument("-nb", "--no-build", action="store_true", help="Only download/extract libraries, don't build them")
     args.add_argument("-t", "--target", nargs="+", help="Only download and build specific libraries")
-    args.add_argument("-f", "--force", help="Force Run Everything")
-    args.add_argument("-c", "--clean", help="Clean Everything in the thirdparty folder")
+    args.add_argument(
+        "--configs",
+        nargs="+",
+        default=["Release"],
+        choices=["Release", "Debug", "RelWithDebInfo"],
+        help="CMake build configurations to compile (default: Release)",
+    )
+    args.add_argument(
+        "--all-configs",
+        action="store_true",
+        help="Build Release, Debug, and RelWithDebInfo configurations",
+    )
+    args.add_argument("-f", "--force", action="store_true", help="Force re-download and re-extract everything")
+    args.add_argument("-c", "--clean", action="store_true", help="Clean build folders inside thirdparty libraries")
     return args.parse_args()
 
 
@@ -271,19 +290,23 @@ def cmake_built_targets(targets: List[str]):
         print(f"Building {CUR_PROJECT} - {target}\n")
         if not syscmd(f"cmake --build ./build --config {target} --parallel", f"Failed to build in {target}"):
             return False
-    
+
     return True
+
+
+def active_configs(supported: List[str]) -> List[str]:
+    selected = [cfg for cfg in BUILD_CONFIGS if cfg in supported]
+    return selected if selected else [supported[0]]
 
 
 # =================================================================================================
 
 
 def post_jpeg_extract():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("libjpeg-turbo"):
         return
-        
-    set_project("libjpeg-turbo")
 
+    set_project("libjpeg-turbo")
     os.chdir("libjpeg-turbo")
 
     build_options = "-DWITH_TOOLS=OFF -DWITH_TESTS=OFF -DWITH_SYSTEM_SPNG=OFF -DWITH_SYSTEM_ZLIB=OFF -DPNG_SUPPORTED=OFF"
@@ -291,24 +314,17 @@ def post_jpeg_extract():
     if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
         return
 
-    print("Building libjpeg-turbo - Release\n")
-    if not syscmd(f"cmake --build ./build --config Release --parallel", "Failed to build in Release"):
-        return
-
-    print("Building libjpeg-turbo - Debug\n")
-    if not syscmd(f"cmake --build ./build --config Debug --parallel", "Failed to build in Debug"):
-        return
+    cmake_built_targets(active_configs(["Release", "Debug"]))
 
 
 # =================================================================================================
 
 
 def post_zlib_extract():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("zlib-ng"):
         return
 
     set_project("zlib-ng")
-
     os.chdir("zlib-ng")
 
     build_options = "-DWITH_GTEST=OFF -DZLIB_COMPAT=ON"
@@ -316,241 +332,253 @@ def post_zlib_extract():
     if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
         return
 
-    print("Building zlib-ng - Release\n")
-    if not syscmd(f"cmake --build ./build --config Release --parallel", "Failed to build in Release"):
-        return
+    # libspng links against Release/zlibstatic.lib on Windows, so keep Release built when needed
+    targets = active_configs(["Release", "Debug"])
+    if SYS_OS == OS.Windows and "Release" not in targets:
+        targets = ["Release"] + targets
 
-    print("Building zlib-ng - Debug\n")
-    if not syscmd(f"cmake --build ./build --config Debug --parallel", "Failed to build in Debug"):
-        return
+    cmake_built_targets(targets)
 
 
 # =================================================================================================
 
 
 def post_libspng_extract():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("libspng"):
         return
 
     set_project("libspng")
-
     os.chdir("libspng")
 
-    print(os.getcwd())
-
-    zlib_path = os.getcwd() + "/../zlib-ng/build"
-    zlib_build = os.getcwd()+ "/../zlib-ng/build"
-
+    zlib_path = os.path.join(ROOT_DIR, "zlib-ng", "build")
     if SYS_OS == OS.Windows:
-        zlib_build += "/Release/zlibstatic.lib"
-    elif SYS_OS == OS.Linux:
-        zlib_build += "/libz.so"
+        zlib_build = os.path.join(zlib_path, "Release", "zlibstatic.lib")
+    else:
+        zlib_build = os.path.join(zlib_path, "libz.so")
 
-    build_options = f"-DBUILD_EXAMPLES=OFF -DSPNG_SHARED=ON -DZLIB_LIBRARY={zlib_build} -DZLIB_INCLUDE_DIR={zlib_path}"
+    build_options = f'-DBUILD_EXAMPLES=OFF -DSPNG_SHARED=ON "-DZLIB_LIBRARY={zlib_build}" "-DZLIB_INCLUDE_DIR={zlib_path}"'
 
     if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
         return
 
     cmake_built_targets(["Release"])
-    
+
 
 # =================================================================================================
 
 
 def post_libwebp_extract():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("libwebp"):
         return
 
     set_project("libwebp")
     os.chdir("libwebp")
 
-    build_options = "-DWEBP_BUILD_ANIM_UTILS=OFF "
-    build_options += "-DWEBP_BUILD_CWEBP=OFF "
-    build_options += "-DWEBP_BUILD_DWEBP=OFF "
-    build_options += "-DWEBP_BUILD_GIF2WEBP=OFF "
-    build_options += "-DWEBP_BUILD_IMG2WEBP=OFF "
-    build_options += "-DWEBP_BUILD_VWEBP=ON "
-    build_options += "-DWEBP_BUILD_EXTRAS=OFF "
+    build_options = (
+        "-DWEBP_BUILD_ANIM_UTILS=OFF "
+        "-DWEBP_BUILD_CWEBP=OFF "
+        "-DWEBP_BUILD_DWEBP=OFF "
+        "-DWEBP_BUILD_GIF2WEBP=OFF "
+        "-DWEBP_BUILD_IMG2WEBP=OFF "
+        "-DWEBP_BUILD_VWEBP=ON "
+        "-DWEBP_BUILD_EXTRAS=OFF "
+    )
 
     if not syscmd(f"cmake -B build {build_options} .", "Failed to run cmake"):
         return
 
-    cmake_built_targets(["RelWithDebInfo", "Release", "Debug"])
+    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
 
 
 def post_freetype_extract():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("freetype"):
         return
 
     set_project("Freetype")
     os.chdir("freetype")
 
     if SYS_OS == OS.Windows:
-        for cfg in {"Debug Static", "Release Static", "Debug", "Release"}:
-            # cmd = f"\"{VS_MSBUILD}\" \"{fix_proj}\" -property:Configuration={cfg} -property:Platform=x64"
-            cmd = [VS_MSBUILD, "builds\\windows\\vc2010\\freetype.vcxproj", f"-property:Configuration={cfg}", "-property:Platform=x64"]
-            subprocess.call(cmd)
+        if not VS_MSBUILD:
+            setup_vs_env()
 
+        # CMakeLists.txt links against objs/x64/Release Static
+        ft_configs = []
+        if "Release" in BUILD_CONFIGS or "RelWithDebInfo" in BUILD_CONFIGS:
+            ft_configs.append("Release Static")
+        if "Debug" in BUILD_CONFIGS:
+            ft_configs.append("Debug Static")
+        if not ft_configs:
+            ft_configs = ["Release Static"]
+
+        for cfg in ft_configs:
+            print(f"Building Freetype - {cfg}\n")
+            cmd = [
+                VS_MSBUILD,
+                "builds\\windows\\vc2010\\freetype.vcxproj",
+                f"-property:Configuration={cfg}",
+                "-property:Platform=x64",
+            ]
+            syscall(cmd, f"Failed to build Freetype ({cfg})")
     else:
-        print(" ------------------------ TODO: BUILD FREETYPE ON LINUX !!! ------------------------ ")
-
-    pass
+        print("Skipping Freetype build on Linux (system freetype package is used)")
 
 
 # =================================================================================================
 
 
 def compile_nativefiledialog():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("nativefiledialog"):
         return
 
     set_project("Native File Dialog")
     os.chdir("nativefiledialog")
 
-    if not syscmd(f"cmake -B build .", "Failed to run cmake"):
+    if not syscmd("cmake -B build .", "Failed to run cmake"):
         return
 
-    cmake_built_targets(["RelWithDebInfo", "Release", "Debug"])
+    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
 
 
 def compile_ckdl():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("ckdl"):
         return
 
     set_project("ckdl")
     os.chdir("ckdl")
 
-    if not syscmd(f"cmake -B build -DBUILD_SHARED_LIBS=ON .", "Failed to run cmake"):
+    if not syscmd("cmake -B build -DBUILD_SHARED_LIBS=ON .", "Failed to run cmake"):
         return
 
-    cmake_built_targets(["RelWithDebInfo", "Release", "Debug"])
+    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
 
 
-def libjxl_run():
-    set_project("jxl")
-
+def libjxl_fetch():
     # Stable version of libjxl to use
     branch = "v0.12.x"
+    jxl_dir = os.path.join(ROOT_DIR, "libjxl")
+    version_file = os.path.join(jxl_dir, "IMAGE_VIEW_VERSION")
 
-    # TODO: implement a global basic version check system for tasks
-    # check version
-    redownload = False
-    if os.path.isdir("libjxl"):
-        if os.path.isfile("libjxl/IMAGE_VIEW_VERSION"):
-            version = ""
-            with open("libjxl/IMAGE_VIEW_VERSION", "r") as version_io:
-                version = version_io.read()
+    redownload = ARGS.force
+    if not redownload and os.path.isdir(jxl_dir):
+        if os.path.isfile(version_file):
+            with open(version_file, "r") as version_io:
+                version = version_io.read().strip()
 
             if version != branch:
-                print_color(Color.YELLOW, "JXL: Version mismatch: got version {version}, expected {branch}")
+                print_color(Color.YELLOW, f"JXL: Version mismatch: got version {version}, expected {branch}")
                 redownload = True
         else:
             print_color(Color.YELLOW, "JXL: Version file not found, redownloading!")
             redownload = True
 
-    if redownload:
-        shutil.rmtree("libjxl")
+    if redownload and os.path.isdir(jxl_dir):
+        shutil.rmtree(jxl_dir)
 
-    # NOTE: this probably could just be a submodule in this repo, but i want less submodules downloaded so it's a bit faster, and takes less space'
-    if not os.path.isdir("libjxl"):
-        # NOTE: should we only clone some submodules?
-        # if not syscmd(f"git clone --branch {branch} https://github.com/libjxl/libjxl.git --recursive --shallow-submodules", "Failed to clone libjxl with git"):
-        if not syscmd(f"git clone --branch {branch} --single-branch --depth 1 https://github.com/libjxl/libjxl.git", "Failed to clone libjxl with git"):
+    if not os.path.isdir(jxl_dir):
+        print_color(Color.CYAN, f"Cloning \"jxl\" ({branch})")
+        if not syscall(
+            ["git", "clone", "--branch", branch, "--single-branch", "--depth", "1", "https://github.com/libjxl/libjxl.git", jxl_dir],
+            "Failed to clone libjxl with git",
+            project="jxl",
+        ):
             return
 
-        # init some submodules
-        if not syscmd(f"git -C libjxl/third_party submodule update --depth 1 --init highway brotli skcms libpng zlib", "Failed to init libjxl submodules"):
+        if not syscall(
+            ["git", "-C", os.path.join(jxl_dir, "third_party"), "submodule", "update", "--depth", "1", "--init", "highway", "brotli", "skcms", "libpng", "zlib"],
+            "Failed to init libjxl submodules",
+            project="jxl",
+        ):
             return
 
-        with open("libjxl/IMAGE_VIEW_VERSION", "w") as version_io:
+        with open(version_file, "w") as version_io:
             version_io.write(branch)
+    else:
+        print_color(Color.CYAN, "Already Downloaded: jxl")
 
-        # add spacing
-        print()
 
-    if ARGS.no_build:
+def libjxl_build():
+    if ARGS.no_build or not os.path.isdir("libjxl"):
         return
 
+    set_project("jxl")
     os.chdir("libjxl")
 
-    defines = "-DBUILD_SHARED_LIBS=ON -DJPEGXL_ENABLE_FUZZERS=OFF -DCXX_FUZZERS_SUPPORTED=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_MANPAGES=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_OPENEXR=OFF -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_BENCHMARK=OFF -DBUILD_TESTING=OFF -DJPEGXL_ENABLE_TOOLS=OFF"
+    defines = (
+        "-DBUILD_SHARED_LIBS=ON "
+        "-DJPEGXL_ENABLE_FUZZERS=OFF "
+        "-DCXX_FUZZERS_SUPPORTED=OFF "
+        "-DJPEGXL_ENABLE_DOXYGEN=OFF "
+        "-DJPEGXL_ENABLE_MANPAGES=OFF "
+        "-DJPEGXL_ENABLE_EXAMPLES=OFF "
+        "-DJPEGXL_ENABLE_JNI=OFF "
+        "-DJPEGXL_ENABLE_OPENEXR=OFF "
+        "-DJPEGXL_ENABLE_SJPEG=OFF "
+        "-DJPEGXL_ENABLE_BENCHMARK=OFF "
+        "-DBUILD_TESTING=OFF "
+        "-DJPEGXL_ENABLE_TOOLS=OFF"
+    )
 
-    # if not syscmd(f"cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DJPEGXL_STATIC=ON -DJPEGXL_ENABLE_FUZZERS=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_MANPAGES=OFF -DJPEGXL_ENABLE_BENCHMARK=OFF -DBUILD_TESTING=0.", "Failed to run cmake"):
-    # if not syscmd(f"cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=ON -DJPEGXL_STATIC=ON -DJPEGXL_ENABLE_FUZZERS=OFF -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_MANPAGES=OFF -DJPEGXL_ENABLE_BENCHMARK=OFF -DBUILD_TESTING=OFF", "Failed to run cmake"):
     if not syscmd(f"cmake -B build -DCMAKE_BUILD_TYPE=Release {defines}", "Failed to run cmake"):
         return
 
-    #print("Building jxl - RelWithDebInfo\n")
-    #if not syscmd(f"cmake --build ./build --config RelWithDebInfo", "Failed to build in RelWithDebInfo"):
-    #    return
-
-    print("Building jxl - Release\n")
-    if not syscmd(f"cmake --build ./build --config Release --parallel", "Failed to build in Release"):
-        return
-
-    #print("Building jxl - Debug\n")
-    #if not syscmd(f"cmake --build ./build --config Debug", "Failed to build in Debug"):
-    #    return
+    cmake_built_targets(["Release"])
 
 
 # =================================================================================================
 
 
 def compile_sourcepp():
-    if ARGS.no_build:
+    if ARGS.no_build or not os.path.isdir("sourcepp"):
         return
 
     set_project("sourcepp")
     os.chdir("sourcepp")
 
-    build_ops = ("-DSOURCEPP_LIBS_START_ENABLED=OFF "
-                 "-DSOURCEPP_USE_VTFPP=ON "
-                 "-DSOURCEPP_VTFPP_SUPPORT_EXR=OFF "
-                 "-DSOURCEPP_VTFPP_SUPPORT_JXL=OFF "
-                 "-DSOURCEPP_VTFPP_SUPPORT_QOI=OFF "
-                 "-DSOURCEPP_VTFPP_SUPPORT_WEBP=OFF "
-                 )
+    build_ops = (
+        "-DSOURCEPP_LIBS_START_ENABLED=OFF "
+        "-DSOURCEPP_USE_VTFPP=ON "
+        "-DSOURCEPP_VTFPP_SUPPORT_EXR=OFF "
+        "-DSOURCEPP_VTFPP_SUPPORT_JXL=OFF "
+        "-DSOURCEPP_VTFPP_SUPPORT_QOI=OFF "
+        "-DSOURCEPP_VTFPP_SUPPORT_WEBP=OFF "
+    )
 
     if not syscmd(f"cmake -B build {build_ops} .", "Failed to run cmake"):
         return
 
-    cmake_built_targets(["RelWithDebInfo", "Release", "Debug"])
+    cmake_built_targets(active_configs(["RelWithDebInfo", "Release", "Debug"]))
 
 
 # =================================================================================================
 
+
 def get_latest_mpv_release():
     api_url = "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest"
-    # GitHub requires a User-Agent header
     req = Request(api_url, headers={'User-Agent': 'Mozilla/5.0'})
-    
+
     try:
         response = urlopen(req, timeout=30)
-        # Decode and parse the JSON response
         data = json.loads(response.read().decode('utf-8'))
-        
-        # Look through all assets attached to the latest release
+
         for asset in data.get('assets', []):
             name = asset.get('name', '')
-            # Match the specific x86_64-v3-dev archive
             if name.startswith('mpv-dev-x86_64-v3-'):
                 return asset.get('browser_download_url'), name
-                
+
     except Exception as e:
-        print(f"Error fetching latest mpv release from GitHub API: {e}")
-        
+        record_error(f"mpv: Error fetching latest release from GitHub API: {e}")
+
     return None, None
-# Fetch the dynamic url and filename
-mpv_url, mpv_file = get_latest_mpv_release()
+
 
 # =================================================================================================
 
@@ -562,20 +590,26 @@ Basic Structure for a task here:
 
     # OPTIONAL: URL for downloading the file
     "url":  "ENTRY",
-    
+
+    # OPTIONAL: Callable returning (url, filename) lazily only when download is actually needed
+    "url_func": function_pointer,
+
     # OPTIONAL: Filename that gets downloaded, most stuff from github is different from the url filename
     "file": "FILENAME.zip/7z",
-    
-    # OPTIONAL: A compile function to run after extracting it
+
+    # OPTIONAL: Custom fetch function to run during Phase 1 (e.g. git clone)
+    "fetch_func": function_pointer,
+
+    # OPTIONAL: A compile/setup function to run during Phase 2 after extracting it
     "func": function_pointer,
-    
+
     # OPTIONAL: Name of the folder the file is extracted to, and will be renamed to what "name" is, usually not needed
     "extracted_folder": "",
-    
+
     # OPTIONAL: Name of the folder to extract into
     "extract_folder": "",
-    
-    # OPTIONAL: If we can't extract this, tell the user to extract it manually, thanks p7zr and mpv...
+
+    # OPTIONAL: If we can't extract this, tell the user to extract it manually
     "user_extract": False,
 },
 '''
@@ -590,12 +624,6 @@ TASK_LIST = {
             "file": "freetype-2.14.1.tar.xz",
             "func": post_freetype_extract,
         },
-        # {
-        #     "name": "mozjpeg",
-        #     "url":  "https://github.com/mozilla/mozjpeg/archive/refs/tags/v4.1.1.zip",
-        #     "file": "mozjpeg-4.1.1.zip",
-        #     "func": post_mozjpeg_extract,
-        # },
         {
             "name": "libjpeg-turbo",
             "url":  "https://github.com/libjpeg-turbo/libjpeg-turbo/archive/refs/tags/3.2.0.zip",
@@ -610,8 +638,6 @@ TASK_LIST = {
         },
         {
             "name": "libspng",
-            # "url":  "https://github.com/randy408/libspng/archive/v0.7.4.zip",
-            # "file": "libspng-0.7.4.zip",
             "url":  "https://github.com/felixbuenemann/libspng/archive/refs/heads/apng-support.zip",
             "file": "libspng-apng-support.zip",
             "func": post_libspng_extract,
@@ -622,12 +648,6 @@ TASK_LIST = {
             "file": "libwebp-main.zip",
             "func": post_libwebp_extract,
         },
-    #   {
-    #       "name": "nativefiledialog",
-    #       "url":  "https://github.com/btzy/nativefiledialog-extended/archive/refs/tags/v1.2.1.zip",
-    #       "file": "nativefiledialog-extended-1.2.1.zip",
-    #       "func": compile_nativefiledialog,
-    #   },
         {
             "name": "ckdl",
             "url":  "https://github.com/tjol/ckdl/archive/refs/heads/main.zip",
@@ -642,7 +662,8 @@ TASK_LIST = {
         },
         {
             "name": "jxl",
-            "func": libjxl_run,
+            "fetch_func": libjxl_fetch,
+            "func": libjxl_build,
         },
         {
             "name": "sourcepp",
@@ -654,7 +675,6 @@ TASK_LIST = {
 
     # Windows Only
     OS.Windows: [
-
         # MUST BE FIRST FOR VSWHERE !!!!!
         {
             "name": "vswhere",
@@ -671,14 +691,12 @@ TASK_LIST = {
             "name": "FreeImageRe",
             "url":  "https://github.com/agruzdev/FreeImageRe/releases/download/v4.2.0/FreeImageRe-v4.2.0-win64.zip",
             "extract_folder": "FreeImageRe",
-            "file": "FreeImageRe-v4.1.1-win64.zip",
+            "file": "FreeImageRe-v4.2.0-win64.zip",
         },
         {
             "name": "mpv",
-            "url":  mpv_url,
-            "file": mpv_file,
-            "extracted_folder": "mpv",
-            "user_extract": True,
+            "url_func": get_latest_mpv_release,
+            "extract_folder": "mpv",
         },
         {
             "name": "ffmpeg",
@@ -702,31 +720,79 @@ TASK_LIST = {
 # =================================================================================================
 
 
-def download_file(url: str) -> bytes:
+def download_file(url: str, project: str = "download") -> bytes:
     req = Request(url, headers={'User-Agent': 'Mozilla/5.0'})
     try:
-        # time_print("sending request")
-        # time_print("Attempting Download: " + url)
         response = urlopen(req, timeout=120)
         file_data: bytes = response.read()
-        # time_print("received request")
-    except Exception as F:
-        error("Error opening url: ", url, "\n", str(F), "\n")
+    except Exception as exc:
+        record_error(f"{project}: Error opening url {url}: {exc}")
         return b""
 
     return file_data
 
 
-def write_file(file: str, file_data: bytes) -> bool:
+def write_file(file: str, file_data: bytes, project: str = "write") -> bool:
     try:
         file_io: BinaryIO
         with open(file, mode="wb") as file_io:
             file_io.write(file_data)
-    except Exception as E:
-        print(f"Failed to write \"{file}\", {E}")
+    except Exception as exc:
+        record_error(f"{project}: Failed to write \"{file}\": {exc}")
         return False
 
     return True
+
+
+def get_7z():
+    if SYS_OS == OS.Windows:
+        for exe in ("7z.exe", "7z"):
+            path_7z = shutil.which(exe)
+            if path_7z:
+                return path_7z
+
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\7-Zip") as key:
+                install_location, _ = winreg.QueryValueEx(key, "InstallLocation")
+                path_7z = os.path.join(install_location, "7z.exe")
+                if os.path.exists(path_7z):
+                    return path_7z
+        except Exception:
+            pass
+
+        fallback7z = os.path.join(ROOT_DIR, "7z", "7zr.exe")
+        if os.path.exists(fallback7z):
+            return fallback7z
+    else:
+        for exe in ("7z", "7zz", "7za"):
+            path_7z = shutil.which(exe)
+            if path_7z:
+                return path_7z
+
+    return None
+
+
+def check_7z(project: str = "7z"):
+    with SEVENZIP_LOCK:
+        path_7z = get_7z()
+        if path_7z:
+            return path_7z
+
+        if SYS_OS == OS.Windows:
+            fallback7z = os.path.join(ROOT_DIR, "7z", "7zr.exe")
+            os.makedirs(os.path.dirname(fallback7z), exist_ok=True)
+            print_color(Color.GREEN, "Downloading 7zr.exe")
+
+            file_data = download_file("https://www.7-zip.org/a/7zr.exe", project="7zr")
+            if file_data != b"" and write_file(fallback7z, file_data, project="7zr"):
+                return fallback7z
+
+            record_error(f"{project}: Failed to download 7zr.exe")
+            return None
+
+        record_error(f"{project}: 7z not found on PATH (install p7zip / 7zip)")
+        return None
 
 
 def extract_file_user(file: str, folder: str) -> bool:
@@ -743,145 +809,216 @@ def extract_file_user(file: str, folder: str) -> bool:
     return True
 
 
-def extract_file(tmp_file: str, file_ext: str, tmp_folder: str, folder: str, user_extract: bool) -> bool:
+def extract_file(tmp_file: str, file_ext: str, tmp_folder: str, folder: str, user_extract: bool, project: str) -> bool:
     if not os.path.isdir(folder):
-        os.makedirs(folder)
+        os.makedirs(folder, exist_ok=True)
 
     return_value = False
     if user_extract:
         return_value = extract_file_user(tmp_file, tmp_folder)
     else:
         if file_ext == "7z":
-            py7zr.unpack_7zarchive(tmp_file, folder)
-            return_value = True
+            path_7z = check_7z(project)
+            if path_7z:
+                return_value = syscall([path_7z, "x", tmp_file, f"-o{folder}", "-y"], "Failed to extract 7z archive", project=project)
         elif file_ext == "xz":
             with tarfile.open(tmp_file, "r:xz") as tar:
                 tar.extractall(path=folder)
             return_value = True
         elif file_ext == "gz":
-            # lazy
             if tmp_file.endswith(".tar.gz"):
                 with tarfile.open(tmp_file, "r:gz") as tar:
                     tar.extractall(path=folder)
-                # with gzip.open(tmp_file, "rb") as archive:
-                #     with tarfile.open(archive, "r:xz") as tar:
-                #         tar.extractall(path=folder)
                 return_value = True
         elif file_ext == "zip":
-            zf = ZipFile(tmp_file)
-            zf.extractall(folder)
-            zf.close()
+            with ZipFile(tmp_file) as zf:
+                zf.extractall(folder)
             return_value = True
         elif file_ext == "exe":
-            pass
+            return_value = True
         else:
             return_value = extract_file_user(tmp_file, tmp_folder)
 
-    os.remove(tmp_file)
+    if return_value and file_ext != "exe" and os.path.exists(tmp_file):
+        os.remove(tmp_file)
+
     return return_value
 
 
-def handle_item(item: dict):
-    url = item["url"] if "url" in item else ""
-    file = item["file"] if "file" in item else ""
-    name = item["name"] if "name" in item else ""
-    func = item["func"] if "func" in item else None
-    extracted_folder = item["extracted_folder"] if "extracted_folder" in item else None
-    extract_folder = item["extract_folder"] if "extract_folder" in item else "."
-    user_extract = item["user_extract"] if "user_extract" in item else False
+def fetch_item(item: dict):
+    name = item.get("name", "")
+    if ARGS.target is not None and name not in ARGS.target:
+        return
 
-    # Check if we want this item
-    if ARGS.target is not None:
-        if name not in ARGS.target:
+    # 1. Custom fetch functions (like git clone for libjxl)
+    fetch_func = item.get("fetch_func")
+    if fetch_func:
+        try:
+            fetch_func()
+        except Exception as exc:
+            record_error(f"{name}: Fetch function crashed: {exc}")
+        return
+
+    # 2. Standard URL / archive download
+    url = item.get("url", "")
+    file = item.get("file", "")
+    url_func = item.get("url_func")
+    extract_folder = item.get("extract_folder", ".")
+    user_extract = item.get("user_extract", False)
+
+    if not file and not url_func:
+        return
+
+    # Check if already downloaded BEFORE making any GitHub API call
+    target_dir = os.path.join(ROOT_DIR, name)
+    is_non_archive = bool(file) and file.rsplit(".", 1)[-1] not in ("zip", "7z", "xz", "gz")
+    already_present = os.path.isfile(os.path.join(ROOT_DIR, file)) if is_non_archive else os.path.isdir(target_dir)
+
+    if already_present and not ARGS.force:
+        print_color(Color.CYAN, f"Already Downloaded: {name}")
+        return
+
+    if url_func:
+        resolved_url, resolved_file = url_func()
+        if not resolved_url or not resolved_file:
+            record_error(f"{name}: Failed to resolve download URL")
+            return
+        url = resolved_url
+        file = resolved_file
+
+    folder, file_ext = file.rsplit(".", 1)
+    is_zip = file_ext in ("zip", "7z", "xz", "gz")
+
+    if not url:
+        record_error(f"{name}: Download file specified, but no url to download it!")
+        return
+
+    if folder.endswith(".tar"):
+        folder = folder.rsplit(".", 1)[0]
+
+    extracted_folder = item.get("extracted_folder")
+    if extracted_folder:
+        folder = extracted_folder
+
+    print_color(Color.CYAN, f"Downloading \"{name}\"")
+    file_data: bytes = download_file(url, project=name)
+    if file_data == b"":
+        return
+
+    tmp_file = os.path.join(ROOT_DIR, file if (user_extract or not is_zip) else "tmp." + file)
+    if not write_file(tmp_file, file_data, project=name):
+        return
+
+    # Defer interactive user extraction to main thread during Phase 2
+    if is_zip and not user_extract:
+        dest_folder = ROOT_DIR if extract_folder == "." else os.path.join(ROOT_DIR, extract_folder)
+        if ARGS.force and extract_folder != "." and os.path.isdir(dest_folder):
+            shutil.rmtree(dest_folder)
+
+        if not extract_file(tmp_file, file_ext, folder, dest_folder, False, project=name):
             return
 
-    if file:
-        # folder, file_ext = os.path.splitext(file)
-        folder, file_ext = file.rsplit(".", 1)
-        is_zip = file_ext in ("zip", "7z", "xz", "gz")
+        if folder != name and extract_folder == ".":
+            src_path = os.path.join(ROOT_DIR, folder)
+            if os.path.isdir(target_dir):
+                shutil.rmtree(target_dir)
+            if os.path.exists(src_path):
+                os.rename(src_path, target_dir)
 
-        if not url:
-            error = f"Project \"{name}\" Has a download file specified, but no url to download it!"
-            ERROR_LIST.append(error)
-            sys.stderr.write(error)
-            return
 
-        # HACK
-        if folder.endswith(".tar"):
-            folder = folder.rsplit(".", 1)[0]
+def build_item(item: dict):
+    name = item.get("name", "")
+    if ARGS.target is not None and name not in ARGS.target:
+        return
 
-        if extracted_folder:
-            folder = extracted_folder
+    # Handle any deferred interactive extraction on the main thread
+    if item.get("user_extract", False):
+        file = item.get("file", "")
+        if file:
+            folder = item.get("extracted_folder", file.rsplit(".", 1)[0])
+            file_path = os.path.join(ROOT_DIR, file)
+            if os.path.exists(file_path):
+                if extract_file_user(file_path, os.path.join(ROOT_DIR, folder)):
+                    os.remove(file_path)
 
-        # if force, a zip file and not directory, or not a zip file or regular file
-        if ARGS.force or (is_zip and not os.path.isdir(name)) or (not is_zip and not os.path.isfile(file)):
-            print_color(Color.CYAN, f"Downloading \"{name}\"")
-
-            file_data: bytes = download_file(url)
-            if file_data == b"":
-                return
-
-            if user_extract or not is_zip:
-                tmp_file = file
-            else:
-                tmp_file = "tmp." + file
-
-            if not write_file(tmp_file, file_data):
-                return False
-
-            if is_zip:
-                if not extract_file(tmp_file, file_ext, folder, extract_folder, user_extract):
-                    return
-
-                # rename it
-                if folder != name and extract_folder == ".":
-                    os.rename(folder, name)
-
-        else:
-            print_color(Color.CYAN, f"Already Downloaded: {name}")
-
+    func = item.get("func")
     if func:
         print_color(Color.CYAN, f"Running Task Function: \"{name}\"")
         try:
             func()
-        except Exception as e:
-            print(f"Task Function Crashed with error: {e}")
+        except Exception as exc:
+            record_error(f"{name}: Task function crashed: {exc}")
+        finally:
+            reset_dir()
+
+
+def clean_builds():
+    all_tasks = TASK_LIST[SYS_OS] + TASK_LIST[OS.Any]
+    cleaned = 0
+    for item in all_tasks:
+        name = item.get("name", "")
+        if ARGS.target is not None and name not in ARGS.target:
+            continue
+
+        folder_name = "libjxl" if name == "jxl" else name
+        build_path = os.path.join(ROOT_DIR, folder_name, "build")
+        if os.path.isdir(build_path):
+            print_color(Color.YELLOW, f"Cleaning {build_path}")
+            shutil.rmtree(build_path)
+            cleaned += 1
+
+    print_color(Color.GREEN, f"Cleaned {cleaned} build folder(s)")
 
 
 def main():
+    global BUILD_CONFIGS
+    reset_dir()
+
+    if ARGS.all_configs:
+        BUILD_CONFIGS = ["RelWithDebInfo", "Release", "Debug"]
+    else:
+        BUILD_CONFIGS = ARGS.configs
+
     if ARGS.clean:
-        print("NOT IMPLEMENTED YET!!!")
+        clean_builds()
         return
 
-    # Do your platform first (need to be first on windows for vswhere.exe)
+    active_tasks = TASK_LIST[SYS_OS] + TASK_LIST[OS.Any]
+
+    print_color(Color.GREEN, "\n--- Phase 1: Downloading & Extracting ---\n")
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        futures = [executor.submit(fetch_item, item) for item in active_tasks]
+        for future in as_completed(futures):
+            try:
+                future.result()
+            except Exception as exc:
+                record_error(f"Worker thread failed: {exc}")
+
+    print_color(Color.GREEN, f"\n--- Phase 2: Building ({', '.join(BUILD_CONFIGS)}) ---\n")
+
+    # Run platform-specific tasks first (vswhere must run before builds on Windows)
     for item in TASK_LIST[SYS_OS]:
-        handle_item(item)
+        build_item(item)
 
-    print("\n---------------------------------------------------------\n")
-
-    # Do all platforms last
     for item in TASK_LIST[OS.Any]:
-        handle_item(item)
-        reset_dir()
+        build_item(item)
 
-    # check for any errors and print them
     errors_str = "Error" if len(ERROR_LIST) == 1 else "Errors"
     if len(ERROR_LIST) > 0:
         print("\n---------------------------------------------------------")
         sys.stderr.write(f"\n{len(ERROR_LIST)} {errors_str}:\n")
-        for error in ERROR_LIST:
-            sys.stderr.write(error)
+        for err in ERROR_LIST:
+            sys.stderr.write(err)
 
     print(f"\n"
           f"---------------------------------------------------------\n"
           f" Finished - {len(ERROR_LIST)} {errors_str}\n"
           f"---------------------------------------------------------\n")
 
-    if len(ERROR_LIST) > 1:
-        exit(-1)
+    if len(ERROR_LIST) > 0:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
     ARGS = parse_args()
     main()
-

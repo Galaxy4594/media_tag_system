@@ -1,3 +1,2 @@
-./venv/bin/python thirdparty.py
-
-read -p "Press any key to exit"
+#!/usr/bin/env bash
+python3 thirdparty.py "$@"

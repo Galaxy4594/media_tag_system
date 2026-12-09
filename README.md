@@ -1,18 +1,18 @@
-# Media Tag System
+# Media Tag System (Foto Falcon)
 
 ## Usage
-- Bookmarks are stored in config.kdl
+- Bookmarks are stored in `config.kdl`
 - Enter toggles between gallery view and media/fullscreen view when selected on an image or video
 - Files or folders can be dragged in to enter them or look at the file
 
 ## Build Requirements
 
 - CMake
-- Python 3
-- py7zr Python Module
+- Python 3 (standard library only, no pip packages required)
+- Git
 
 ### Windows
-- Visual Studio 2022+ For Windows
+- Visual Studio 2022+
 
 ### Linux
 - libmpv
@@ -20,11 +20,31 @@
 - freetype
 
 ## Building
-- Enter the `thirdparty` folder, and run the `thirdparty.bat` script to download and compile thirdparty stuff
-- On Linux, you may need to run `linux_prepare_python.sh`, which makes a python virtual environment, and installs py7zr to it, then run `thirdparty.sh`
-- If all succeeded, return to the root folder
-- Make a folder called `build` and enter it
-- Enter that folder and in cmd or the terminal, run `cmake ..`
-- On Windows, open media_tag_system.sln and build the project
-- On Linux, run `cmake --build`, or whatever else you want to build it with, like `make -j8` or ninja
-- The program will be in the `out` folder, ready to run
+
+### Windows
+1. Download and build thirdparty dependencies (Release by default; pass `--all-configs` for Debug/RelWithDebInfo too):
+   ```cmd
+   cd thirdparty
+   thirdparty.bat
+   cd ..
+   ```
+2. Configure and build the project:
+   ```cmd
+   cmake_run.cmd
+   ```
+   (Or run `cmake -B build .` and open `build/foto_falcon.sln` / `.slnx` in Visual Studio.)
+
+### Linux
+1. Download and build thirdparty dependencies:
+   ```bash
+   cd thirdparty
+   ./thirdparty.sh
+   cd ..
+   ```
+2. Configure and build:
+   ```bash
+   cmake -B build .
+   cmake --build build --config Release --parallel
+   ```
+
+The compiled binaries will be in the `out/` folder, ready to run.
